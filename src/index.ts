@@ -22,7 +22,16 @@ export interface SuperSearchConfig {
   timeoutMs?: number;
   /** A `fetch` to use in place of the global one. */
   fetch?: typeof globalThis.fetch;
+  /**
+   * A cutoff for a dated search: the web as it was saved at or before this instant. An RFC 3339
+   * time with an explicit zone, such as 2026-11-02T00:00:00Z. At least a minute in the past and
+   * at most 365 days back, less a minute. Sent as the API's as_of. Unset, the search is live.
+   */
+  asOf?: string;
 }
+
+/** How sure a dated search is that a page predates the cutoff. Present only on a dated search. */
+export type JevlinDateEvidence = 'published_before' | 'same_day' | 'undated';
 
 export interface SuperSearchResult {
   url: string;
@@ -34,6 +43,13 @@ export interface SuperSearchResult {
   foundBy: string[];
   /** How many independent indexes (or query forms) listed it. */
   votes: number;
+  /**
+   * On a dated search only: `published_before` (published a day before the cutoff's UTC day),
+   * `same_day` (published on the cutoff's UTC day, which may be after the cutoff time) or
+   * `undated` (no engine gave it a date). `published`, when present, is the earliest date any
+   * engine gave.
+   */
+  dateEvidence?: JevlinDateEvidence;
 }
 
 export interface SuperSearchOutput {
@@ -85,6 +101,18 @@ const baseShape = {
     .describe('Restrict to these bare hostnames, e.g. ["developer.mozilla.org"].'),
 };
 
+// What the model may send. The schema offered is narrower on a dated tool
+// (no recency, no searchQueries), but the body is built from this: a model
+// that ignores its schema has its fields forwarded and gets the API's own
+// refusal, which is the same thing that happens to every other rule.
+type SuperSearchInput = {
+  query: string;
+  searchQueries?: string[];
+  recency?: JevlinRecency;
+  domains?: string[];
+  tier?: JevlinTier;
+};
+
 const tierField = z
   .enum(['fast', 'balanced', 'max'])
   .optional()
@@ -102,7 +130,15 @@ type RouterMerged = {
   excerpt?: string;
   found_by?: { provider?: string }[];
   votes?: number;
+  date_evidence?: string;
 };
+
+// Exactly the three values the contract names. A later contract's value, or
+// anything that is not one of them, leaves the property out rather than let
+// the type say something the value does not.
+function isDateEvidence(v: unknown): v is JevlinDateEvidence {
+  return v === 'published_before' || v === 'same_day' || v === 'undated';
+}
 
 type RouterResponse = {
   request_id?: string;
@@ -116,15 +152,31 @@ type RouterResponse = {
  * returns one merged, de-duplicated list in which every result names the engines that found it.
  */
 export function superSearch(config: SuperSearchConfig = {}) {
-  const inputSchema = config.modelMayChooseTier
-    ? z.object({ ...baseShape, tier: tierField })
-    : z.object(baseShape);
+  const dated = config.asOf !== undefined;
+  // The two inputs the API refuses beside as_of: a snapshot takes no date
+  // filter (as_of_with_recency) and a dated search runs the query alone
+  // (as_of_conflict). Offering them would be offering the model a failure it
+  // cannot fix, so a dated tool simply does not have them.
+  const { recency: _recency, searchQueries: _searchQueries, ...datedShape } = baseShape;
+  const shape = dated ? datedShape : baseShape;
+  // The schema offered narrows with the tool's options; the type the tool
+  // declares stays the widest, so what the body builder reads does not
+  // change with them (SuperSearchInput).
+  const inputSchema = (
+    config.modelMayChooseTier ? z.object({ ...shape, tier: tierField }) : z.object(shape)
+  ) as unknown as z.ZodType<SuperSearchInput>;
+
+  const description =
+    'Search the web with Jevlin SuperSearch: several search engines are asked at once and their results merged into one list. ' +
+    'Each result names the engines that found it (foundBy); a page several engines agree on is more likely the one to read. ' +
+    'Use for current information, documentation, errors, releases and anything you are not sure of.' +
+    (dated
+      ? ' Results are from the web as it was saved at or before the cutoff. Each result\'s dateEvidence says whether it is ' +
+        'published_before the cutoff\'s day, same_day, or undated (no known date).'
+      : '');
 
   return tool({
-    description:
-      'Search the web with Jevlin SuperSearch: several search engines are asked at once and their results merged into one list. ' +
-      'Each result names the engines that found it (foundBy); a page several engines agree on is more likely the one to read. ' +
-      'Use for current information, documentation, errors, releases and anything you are not sure of.',
+    description,
     inputSchema,
     execute: async (input, options): Promise<SuperSearchOutput> => {
       const apiKey = config.apiKey ?? readEnv('JEVLIN_API_KEY');
@@ -138,7 +190,7 @@ export function superSearch(config: SuperSearchConfig = {}) {
       const doFetch = config.fetch ?? globalThis.fetch;
       const base = (config.baseUrl ?? DEFAULT_BASE_URL).replace(/\/+$/, '');
       // A tier the model sends counts only when it was offered one: the tier is a cost decision.
-      const tier = (config.modelMayChooseTier ? (input as { tier?: JevlinTier }).tier : undefined) ?? config.tier;
+      const tier = (config.modelMayChooseTier ? input.tier : undefined) ?? config.tier;
 
       const body: Record<string, unknown> = {
         query: input.query,
@@ -152,6 +204,13 @@ export function superSearch(config: SuperSearchConfig = {}) {
       if (input.domains?.length) body.domain_filter = input.domains.map(bareHost);
       if (input.searchQueries?.length) body.search_queries = input.searchQueries;
       if (config.pageChars) body.page_chars = clamp(config.pageChars, 200, 4000);
+      // Sent exactly as the caller gave it, and an empty string is sent: the
+      // API answers "" with 400 as_of_invalid, so a cutoff variable that came
+      // out empty is an error and not a silent live search. The format, the
+      // range and which deployments serve it are the API's to judge — its
+      // clock and its configuration, not ours — so nothing is checked here
+      // and its refusal is thrown as any other is.
+      if (config.asOf !== undefined) body.as_of = config.asOf;
 
       const timeout = AbortSignal.timeout(config.timeoutMs ?? 30_000);
       const signal = options?.abortSignal ? AbortSignal.any([options.abortSignal, timeout]) : timeout;
@@ -193,6 +252,7 @@ export function superSearch(config: SuperSearchConfig = {}) {
           excerpt: m.excerpt ?? '',
           foundBy: unique((m.found_by ?? []).map(f => f.provider).filter((p): p is string => !!p)),
           votes: m.votes ?? 0,
+          ...(isDateEvidence(m.date_evidence) ? { dateEvidence: m.date_evidence } : {}),
         }));
 
       const out: SuperSearchOutput = {

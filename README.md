@@ -43,6 +43,7 @@ The model sends a `query` and, when it helps, `recency` (`day`, `week`, `month`,
       excerpt: '…',
       foundBy: ['exa', 'brave', 'serper'], // the engines that listed this page
       votes: 3,                             // how many independent indexes did
+      dateEvidence: 'published_before',     // on a dated search only; absent on a live one
     },
   ],
   engines: [{ name: 'exa', status: 'ok', results: 8 }, { name: 'tinyfish', status: 'timeout' }],
@@ -65,10 +66,40 @@ superSearch({
   modelMayChooseTier: false, // true adds `tier` to what the model may send
   timeoutMs: 30_000,
   baseUrl: 'https://api.jevlin.ai',
+  asOf: '2026-11-02T00:00:00Z', // a dated search: the web as it was saved at or before this instant; unset, live
 });
 ```
 
 `tier` decides how many engines a search asks and what it costs, so the model cannot change it unless you set `modelMayChooseTier`.
+
+## Dated search
+
+`asOf` makes every search of that tool a dated one: the web as it was saved at or before that
+instant, for a question whose answer came later, or for an evaluation or training run that must
+not see later pages. It is an RFC 3339 time with an explicit zone (`Z` or an offset): at least a
+minute in the past and at most 365 days back, less a minute (a margin against clock
+differences), normalised by the API to UTC with `Z` and cut to the second — never rounded up, so
+the cutoff used is never later than the one asked for.
+
+The cutoff is a decision of the code that builds the tool, not of the model, so it is an option
+and not a model input: a model that could choose it could widen its own cutoff. One tool has one
+cutoff; build another tool for another cutoff.
+
+With `asOf` set, the model is **not** offered `recency` or `searchQueries`, because the API
+refuses either beside a cutoff (`as_of_with_recency`, `as_of_conflict`) and a model cannot fix
+that refusal. `domains` stays. Without `asOf` the model's inputs are unchanged.
+
+Each result then carries `dateEvidence`: `published_before` (published a day before the
+cutoff's UTC day), `same_day` (published on the cutoff's UTC day, so it may still postdate the
+cutoff time) or `undated` (no engine gave it a date). A live search's results carry no such key.
+`published`, when present, is the earliest date any engine gave the page.
+
+The value is sent exactly as you give it and nothing is checked here — the format, the range and
+whether a deployment serves dated searches are the API's to judge. Its refusals arrive as
+`JevlinError`: `as_of_invalid` (not RFC 3339 with a zone, including `''`), `as_of_out_of_range`,
+`as_of_not_enabled`, `as_of_with_recency`, `as_of_conflict`, `422 as_of_unsupported_for_selection`
+(no engine in the selected tier or preset serves a dated search; the message names the ones that
+do), `403 as_of_requires_platform_key` and `429 as_of_rate_limited` (honour its `Retry-After`).
 
 ## Errors
 
