@@ -173,6 +173,9 @@ describe('superSearch', () => {
       const t = superSearch({ apiKey: 'sr-test', fetch: f, asOf: 'not a date' });
       await expect(t.execute!({ query: 'q' }, opts)).rejects.toMatchObject({ status, code });
       expect(calls).toHaveLength(1);
+      // And it reached the network as given, rather than being dropped or
+      // corrected on the way: the comment above is only true if it did.
+      expect(JSON.parse(String(calls[0]!.init.body)).as_of).toBe('not a date');
       await expect(t.execute!({ query: 'q' }, opts)).rejects.not.toThrow(/sr-test/);
     }
   });
@@ -289,5 +292,89 @@ describe('superSearch', () => {
     const toolResults = result.steps.flatMap(s => s.toolResults);
     expect(toolResults).toHaveLength(1);
     expect((toolResults[0] as { output: { results: unknown[] } }).output.results).toHaveLength(2);
+  });
+
+  // A dated tool is not offered recency or searchQueries, and a model that
+  // sends one anyway does not reach the body with it: the AI SDK parses the
+  // call against inputSchema and zod's object() strips what it does not
+  // know. The search runs dated and without them, rather than being
+  // forwarded and refused — which is what the code comments now say.
+  it("strips a model's unoffered fields on a dated tool, inside generateText", async () => {
+    const { f, calls } = fakeFetch();
+    let turn = 0;
+    const usage = { inputTokens: { total: 1, noCache: 1, cacheRead: 0, cacheWrite: 0 }, outputTokens: { total: 1, text: 1, reasoning: 0 } };
+    const model = new MockLanguageModelV3({
+      doGenerate: async () => {
+        turn++;
+        if (turn === 1) {
+          return {
+            content: [
+              {
+                type: 'tool-call',
+                toolCallId: 'c1',
+                toolName: 'superSearch',
+                input: JSON.stringify({ query: 'q', recency: 'week', searchQueries: ['another wording'] }),
+              },
+            ],
+            finishReason: { unified: 'tool-calls', raw: 'tool_calls' },
+            usage,
+            warnings: [],
+          } as never;
+        }
+        return {
+          content: [{ type: 'text', text: 'done.' }],
+          finishReason: { unified: 'stop', raw: 'stop' },
+          usage,
+          warnings: [],
+        } as never;
+      },
+    });
+
+    await generateText({
+      model,
+      prompt: 'anything',
+      tools: { superSearch: superSearch({ apiKey: 'sr-test', fetch: f, asOf: '2026-11-02T00:00:00Z' }) },
+      stopWhen: isStepCount(3),
+    });
+
+    expect(calls).toHaveLength(1);
+    const body = JSON.parse(String(calls[0]!.init.body));
+    expect(body.as_of).toBe('2026-11-02T00:00:00Z');
+    expect(body.query).toBe('q');
+    expect(body).not.toHaveProperty('recency');
+    expect(body).not.toHaveProperty('search_queries');
+  });
+
+  // The same refusal from an API that does not serve as_of names the field,
+  // because "request body is not valid JSON" is about JSON this package
+  // wrote and reads as a bug here. The status and the code are the API's.
+  it('names asOf when an API that does not serve it refuses the whole body', async () => {
+    const refusal = { code: 'malformed_json', error: 'request body is not valid JSON for this endpoint' };
+
+    // message is a non-enumerable property of Error, so toMatchObject skips
+    // it; it has to be read off the thrown error itself.
+    const thrownBy = async (cfg: Parameters<typeof superSearch>[0]) => {
+      const t = superSearch({ apiKey: 'sr-test', fetch: fakeFetch(400, refusal).f, ...cfg });
+      try {
+        await t.execute!({ query: 'q' }, opts);
+      } catch (e) {
+        return e as JevlinError;
+      }
+      throw new Error('the refusal did not throw');
+    };
+
+    const dated = await thrownBy({ asOf: '2026-11-02T00:00:00Z' });
+    expect(dated).toBeInstanceOf(JevlinError);
+    expect(dated.status).toBe(400);
+    expect(dated.code).toBe('malformed_json');
+    expect(dated.message).toContain('request body is not valid JSON for this endpoint');
+    expect(dated.message).toContain('asOf was sent as as_of; this API may not support dated search: check baseUrl');
+
+    // The same 400 on a live search keeps the API's own words alone: asOf is
+    // then not the reason, and naming it would be a guess.
+    const live = await thrownBy({});
+    expect(live.status).toBe(400);
+    expect(live.code).toBe('malformed_json');
+    expect(live.message).toBe('Jevlin search failed (400 malformed_json): request body is not valid JSON for this endpoint');
   });
 });

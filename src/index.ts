@@ -48,6 +48,9 @@ export interface SuperSearchResult {
    * `same_day` (published on the cutoff's UTC day, which may be after the cutoff time) or
    * `undated` (no engine gave it a date). `published`, when present, is the earliest date any
    * engine gave.
+   *
+   * With a cutoff at midnight (`00:00:00Z`), every `same_day` page is dated on or after it; use
+   * the last second of the day before to keep the value meaningful.
    */
   dateEvidence?: JevlinDateEvidence;
 }
@@ -102,9 +105,13 @@ const baseShape = {
 };
 
 // What the model may send. The schema offered is narrower on a dated tool
-// (no recency, no searchQueries), but the body is built from this: a model
-// that ignores its schema has its fields forwarded and gets the API's own
-// refusal, which is the same thing that happens to every other rule.
+// (no recency, no searchQueries), but the body is built from this, the
+// widest form. A model that ignores its schema does not reach the body with
+// it: inside generateText or streamText the AI SDK parses each tool call
+// against inputSchema and passes the parsed value to execute, and zod's
+// object() strips keys it does not know, so a dated tool's search simply
+// runs without them. A direct execute() call does forward them, and gets
+// the API's own refusal.
 type SuperSearchInput = {
   query: string;
   searchQueries?: string[];
@@ -161,7 +168,9 @@ export function superSearch(config: SuperSearchConfig = {}) {
   const shape = dated ? datedShape : baseShape;
   // The schema offered narrows with the tool's options; the type the tool
   // declares stays the widest, so what the body builder reads does not
-  // change with them (SuperSearchInput).
+  // change with them (SuperSearchInput). Narrowing the schema is what
+  // removes the field: a model's recency on a dated tool is stripped here,
+  // before execute sees it, not forwarded and refused.
   const inputSchema = (
     config.modelMayChooseTier ? z.object({ ...shape, tier: tierField }) : z.object(shape)
   ) as unknown as z.ZodType<SuperSearchInput>;
@@ -236,6 +245,16 @@ export function superSearch(config: SuperSearchConfig = {}) {
           if (text) message = `Jevlin search failed (${res.status} ${code}): ${text}`;
         } catch {
           // a non-JSON refusal keeps the generic message
+        }
+        // An API that does not know as_of answers the whole body with 400
+        // malformed_json, "request body is not valid JSON for this endpoint".
+        // This package wrote that JSON and it is valid, so those words read
+        // as a bug here; the field the API does not know is the one thing
+        // worth naming. The default base URL serves dated search, so this is
+        // a custom baseUrl pointing at a deployment that predates it. The
+        // status and the code stay exactly as the API sent them.
+        if (config.asOf !== undefined && code === 'malformed_json') {
+          message += ' (asOf was sent as as_of; this API may not support dated search: check baseUrl)';
         }
         throw new JevlinError(res.status, code, message);
       }

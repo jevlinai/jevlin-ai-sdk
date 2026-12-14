@@ -43,7 +43,6 @@ The model sends a `query` and, when it helps, `recency` (`day`, `week`, `month`,
       excerpt: '…',
       foundBy: ['exa', 'brave', 'serper'], // the engines that listed this page
       votes: 3,                             // how many independent indexes did
-      dateEvidence: 'published_before',     // on a dated search only; absent on a live one
     },
   ],
   engines: [{ name: 'exa', status: 'ok', results: 8 }, { name: 'tinyfish', status: 'timeout' }],
@@ -66,13 +65,23 @@ superSearch({
   modelMayChooseTier: false, // true adds `tier` to what the model may send
   timeoutMs: 30_000,
   baseUrl: 'https://api.jevlin.ai',
-  asOf: '2026-11-02T00:00:00Z', // a dated search: the web as it was saved at or before this instant; unset, live
 });
 ```
 
-`tier` decides how many engines a search asks and what it costs, so the model cannot change it unless you set `modelMayChooseTier`.
+`tier` decides how many engines a search asks and what it costs, so the model cannot change it unless you set `modelMayChooseTier`. `asOf` is in the next section: it does not combine with the `tier: 'fast'` above.
 
 ## Dated search
+
+```ts
+superSearch({
+  asOf: '2026-11-02T00:00:00Z', // the web as it was saved at or before this instant
+  tier: 'balanced',             // 'fast' does not serve a dated search
+});
+```
+
+A dated search runs on `balanced` (the default) or `max`. `fast` has no engine that serves one
+and is refused with `422 as_of_unsupported_for_selection`, so a key limited to `fast` cannot run
+one — and with `modelMayChooseTier` the model may pick `fast` and get that error.
 
 `asOf` makes every search of that tool a dated one: the web as it was saved at or before that
 instant, for a question whose answer came later, or for an evaluation or training run that must
@@ -89,10 +98,31 @@ With `asOf` set, the model is **not** offered `recency` or `searchQueries`, beca
 refuses either beside a cutoff (`as_of_with_recency`, `as_of_conflict`) and a model cannot fix
 that refusal. `domains` stays. Without `asOf` the model's inputs are unchanged.
 
+A dated search's pages come from one index's saved copies and nothing else is merged in, so a
+dated result names one engine and has `votes: 1` — agreement between engines does not apply to
+one:
+
+```ts
+{
+  url: 'https://kubernetes.io/releases/',
+  title: 'Releases',
+  published: '2026-10-28',
+  excerpt: '…',
+  foundBy: ['perplexity-search'],
+  votes: 1,
+  dateEvidence: 'published_before', // on a dated search only; absent on a live one
+}
+```
+
 Each result then carries `dateEvidence`: `published_before` (published a day before the
 cutoff's UTC day), `same_day` (published on the cutoff's UTC day, so it may still postdate the
 cutoff time) or `undated` (no engine gave it a date). A live search's results carry no such key.
 `published`, when present, is the earliest date any engine gave the page.
+
+With a cutoff at `00:00:00Z`, as in the example above, every `same_day` page is dated on or after
+the cutoff. To keep `same_day` meaningful, use the last second of the day before
+(`2026-11-01T23:59:59Z`), or treat `same_day` as after the cutoff wherever later pages must not
+be seen.
 
 The value is sent exactly as you give it and nothing is checked here — the format, the range and
 whether a deployment serves dated searches are the API's to judge. Its refusals arrive as
