@@ -1,21 +1,29 @@
 name: release
 # A tag vX.Y.Z publishes the version already committed in package.json.
 # No stored npm token: npm trusted publishing mints a short-lived credential
-# from this job's OIDC token when the repository, this workflow file and the
-# `release` environment match the trusted-publisher record on the package.
-# The first version is published by hand, because that record can only be
-# created on a package that already exists.
+# from the publish job's OIDC token when the repository, this workflow file
+# and the `release` environment match the trusted-publisher record on the
+# package. The first version is published by hand, because that record can
+# only be created on a package that already exists.
+#
+# Two jobs on purpose. Only `publish` holds id-token: write, and it installs
+# nothing from the lockfile: the ~2,200 devDependencies (tsup, esbuild,
+# vitest, vite, rollup and their trees) are installed, with their lifecycle
+# scripts disabled, in `build`, which has no OIDC token to mint. A
+# compromised transitive dependency's postinstall running while the
+# request token is live could otherwise have exchanged it for a publish
+# credential and shipped a version with valid provenance. `build` hands
+# dist/ over as an artifact; `publish` checks out package.json, README and
+# LICENSE, downloads dist/ and publishes it, scripts off.
 on:
   push:
     tags: ["v*.*.*"]
 permissions:
   contents: read
 jobs:
-  publish:
+  build:
     runs-on: ubuntu-latest
-    environment: release
     permissions:
-      id-token: write
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -31,10 +39,38 @@ jobs:
           if [ "$GITHUB_REF_NAME" != "$want" ]; then
             echo "tag $GITHUB_REF_NAME does not match package.json ($want)"; exit 1
           fi
-      - run: npm ci
+      # --ignore-scripts: the build needs no install hook (esbuild ships its
+      # platform binary as an optional dependency), and nothing from the
+      # dependency tree runs on a release runner.
+      - run: npm ci --ignore-scripts
       - run: npm run typecheck
       - run: npm test
       - run: npm run build
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+          retention-days: 1
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: "22"
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist/
       - name: Already published?
         id: registry
         run: |
@@ -44,11 +80,13 @@ jobs:
           else
             echo "published=false" >> "$GITHUB_OUTPUT"
           fi
-      # Trusted publishing and --provenance need npm >= 11.5.1.
+      # Trusted publishing and --provenance need npm >= 11.5.1. npm's own
+      # package has no install scripts; it is the one thing installed here.
       - if: steps.registry.outputs.published == 'false'
         run: npm install -g npm@12.0.2
-      # --ignore-scripts: nothing from the package runs while the credential is live.
-      # The build above already produced dist/.
+      # --ignore-scripts: prepublishOnly (typecheck, test, build) already ran
+      # in `build`, on what dist/ was made from; nothing runs while the
+      # credential is live.
       - name: npm publish
         if: steps.registry.outputs.published == 'false'
         run: npm publish --access public --ignore-scripts --provenance
