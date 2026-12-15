@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { generateText, isStepCount } from 'ai';
 import { MockLanguageModelV3 } from 'ai/test';
-import { JevlinError, superSearch } from '../src/index';
+import { toJSONSchema } from 'zod';
+import { JevlinError, superSearch, type SuperSearchOutput } from '../src/index';
 
 const routerAnswer = {
   request_id: '01a1-test',
@@ -138,7 +139,121 @@ describe('superSearch', () => {
     }
   });
 
-  it('runs inside generateText: the model calls the tool, reads the result and answers', async () => {
+
+  // A cutoff is the caller's decision, so it is a config option and never a
+  // model input, and it goes out exactly as it was given: the API's clock
+  // and configuration decide what is valid, not this package.
+  it('sends as_of exactly as given, and only when set', async () => {
+    for (const asOf of ['2026-11-02T00:00:00Z', '2026-11-02T05:30:00+05:30', '2026-11-02T00:00:00.999Z', '']) {
+      const { f, calls } = fakeFetch();
+      const t = superSearch({ apiKey: 'sr-test', fetch: f, asOf });
+      await t.execute!({ query: 'q' }, opts);
+      expect(JSON.parse(String(calls[0]!.init.body)).as_of).toBe(asOf);
+    }
+    const { f, calls } = fakeFetch();
+    const live = superSearch({ apiKey: 'sr-test', fetch: f, tier: 'fast', maxResults: 5 });
+    await live.execute!({ query: 'q' }, opts);
+    const body = JSON.parse(String(calls[0]!.init.body));
+    expect('as_of' in body).toBe(false);
+    expect(body).toEqual({ query: 'q', view: 'merged', max_results: 5, merged_limit: 5, tier: 'fast' });
+  });
+
+  it("passes the API's refusal through and checks nothing itself", async () => {
+    for (const [status, code] of [
+      [400, 'as_of_invalid'],
+      [400, 'as_of_out_of_range'],
+      [400, 'as_of_not_enabled'],
+      [422, 'as_of_unsupported_for_selection'],
+      [403, 'as_of_requires_platform_key'],
+      [429, 'as_of_rate_limited'],
+    ] as [number, string][]) {
+      const { f, calls } = fakeFetch(status, { code, error: 'the API says so' });
+      // An invalid value has to reach the network: a local check here would
+      // be a second copy of a rule that lives in the API.
+      const t = superSearch({ apiKey: 'sr-test', fetch: f, asOf: 'not a date' });
+      await expect(t.execute!({ query: 'q' }, opts)).rejects.toMatchObject({ status, code });
+      expect(calls).toHaveLength(1);
+      // And it reached the network as given, rather than being dropped or
+      // corrected on the way: the comment above is only true if it did.
+      expect(JSON.parse(String(calls[0]!.init.body)).as_of).toBe('not a date');
+      await expect(t.execute!({ query: 'q' }, opts)).rejects.not.toThrow(/sr-test/);
+    }
+  });
+
+  it('maps date evidence only for the three known values', async () => {
+    for (const [value, want] of [
+      ['published_before', 'published_before'],
+      ['same_day', 'same_day'],
+      ['undated', 'undated'],
+      ['future_value', undefined],
+      [null, undefined],
+      ['', undefined],
+      [7, undefined],
+    ] as [unknown, string | undefined][]) {
+      const merged = [{ url: 'https://example.com/a', title: 'Example title', excerpt: 'x', found_by: [{ provider: 'exa' }], votes: 1, date_evidence: value }];
+      const { f } = fakeFetch(200, { ...routerAnswer, merged });
+      const t = superSearch({ apiKey: 'sr-test', fetch: f, asOf: '2026-11-02T00:00:00Z' });
+      const out = (await t.execute!({ query: 'q' }, opts)) as SuperSearchOutput;
+      const result = out.results[0]!;
+      if (want === undefined) {
+        expect('dateEvidence' in result, `date_evidence ${JSON.stringify(value)} was mapped`).toBe(false);
+      } else {
+        expect(result.dateEvidence).toBe(want);
+      }
+    }
+    // Absent entirely.
+    const { f } = fakeFetch();
+    const t = superSearch({ apiKey: 'sr-test', fetch: f, asOf: '2026-11-02T00:00:00Z' });
+    const absent = (await t.execute!({ query: 'q' }, opts)) as SuperSearchOutput;
+    expect('dateEvidence' in absent.results[0]!).toBe(false);
+  });
+
+  it("a live search result has no dateEvidence key and keeps today's key order", async () => {
+    const { f } = fakeFetch();
+    const t = superSearch({ apiKey: 'sr-test', fetch: f });
+    const out = (await t.execute!({ query: 'q' }, opts)) as SuperSearchOutput;
+    expect(Object.keys(out.results[0]!)).toEqual(['url', 'title', 'published', 'excerpt', 'foundBy', 'votes']);
+  });
+
+  it('with asOf the model is not offered recency or searchQueries; without it the schema is unchanged', async () => {
+    const keys = (tool: { inputSchema: unknown }) =>
+      Object.keys((toJSONSchema(tool.inputSchema as never) as { properties: object }).properties);
+    expect(keys(superSearch({ apiKey: 'sr-test' }))).toEqual(['query', 'searchQueries', 'recency', 'domains']);
+    expect(keys(superSearch({ apiKey: 'sr-test', asOf: '2026-11-02T00:00:00Z' }))).toEqual(['query', 'domains']);
+    expect(keys(superSearch({ apiKey: 'sr-test', asOf: '2026-11-02T00:00:00Z', modelMayChooseTier: true }))).toEqual([
+      'query',
+      'domains',
+      'tier',
+    ]);
+    expect(keys(superSearch({ apiKey: 'sr-test', modelMayChooseTier: true }))).toEqual([
+      'query',
+      'searchQueries',
+      'recency',
+      'domains',
+      'tier',
+    ]);
+  });
+
+  it('the description changes only when asOf is set', () => {
+    const live =
+      'Search the web with Jevlin SuperSearch: several search engines are asked at once and their results merged into one list. ' +
+      'Each result names the engines that found it (foundBy); a page several engines agree on is more likely the one to read. ' +
+      'Use for current information, documentation, errors, releases and anything you are not sure of.';
+    expect(superSearch({ apiKey: 'sr-test' }).description).toBe(live);
+    // description may also be a function in the AI SDK's type; this tool's
+    // is always a string.
+    const dated = superSearch({ apiKey: 'sr-test', asOf: '2026-11-02T00:00:00Z' }).description as string;
+    expect(dated.startsWith(live)).toBe(true);
+    expect(dated.slice(live.length)).toBe(
+      " Results are from the web as it was saved at or before the cutoff. Each result's dateEvidence says whether it is " +
+        "published_before the cutoff's day, same_day, or undated (no known date).",
+    );
+  });
+
+  it.each([
+    { name: 'live', asOf: undefined },
+    { name: 'dated', asOf: '2026-11-02T00:00:00Z' },
+  ])('runs inside generateText ($name): the model calls the tool, reads the result and answers', async ({ asOf }) => {
     const { f, calls } = fakeFetch();
     let turn = 0;
     const usage = { inputTokens: { total: 1, noCache: 1, cacheRead: 0, cacheWrite: 0 }, outputTokens: { total: 1, text: 1, reasoning: 0 } };
@@ -165,14 +280,101 @@ describe('superSearch', () => {
     const result = await generateText({
       model,
       prompt: 'Does Postgres 18 have uuidv7?',
-      tools: { superSearch: superSearch({ apiKey: 'sr-test', fetch: f }) },
+      tools: { superSearch: superSearch({ apiKey: 'sr-test', fetch: f, ...(asOf === undefined ? {} : { asOf }) }) },
       stopWhen: isStepCount(3),
     });
 
     expect(calls).toHaveLength(1);
+    // The cutoff reaches the wire from inside a real run, not only from a
+    // direct execute().
+    expect(JSON.parse(String(calls[0]!.init.body)).as_of).toBe(asOf);
     expect(result.text).toBe('uuidv7() is built in.');
     const toolResults = result.steps.flatMap(s => s.toolResults);
     expect(toolResults).toHaveLength(1);
     expect((toolResults[0] as { output: { results: unknown[] } }).output.results).toHaveLength(2);
+  });
+
+  // A dated tool is not offered recency or searchQueries, and a model that
+  // sends one anyway does not reach the body with it: the AI SDK parses the
+  // call against inputSchema and zod's object() strips what it does not
+  // know. The search runs dated and without them, rather than being
+  // forwarded and refused — which is what the code comments now say.
+  it("strips a model's unoffered fields on a dated tool, inside generateText", async () => {
+    const { f, calls } = fakeFetch();
+    let turn = 0;
+    const usage = { inputTokens: { total: 1, noCache: 1, cacheRead: 0, cacheWrite: 0 }, outputTokens: { total: 1, text: 1, reasoning: 0 } };
+    const model = new MockLanguageModelV3({
+      doGenerate: async () => {
+        turn++;
+        if (turn === 1) {
+          return {
+            content: [
+              {
+                type: 'tool-call',
+                toolCallId: 'c1',
+                toolName: 'superSearch',
+                input: JSON.stringify({ query: 'q', recency: 'week', searchQueries: ['another wording'] }),
+              },
+            ],
+            finishReason: { unified: 'tool-calls', raw: 'tool_calls' },
+            usage,
+            warnings: [],
+          } as never;
+        }
+        return {
+          content: [{ type: 'text', text: 'done.' }],
+          finishReason: { unified: 'stop', raw: 'stop' },
+          usage,
+          warnings: [],
+        } as never;
+      },
+    });
+
+    await generateText({
+      model,
+      prompt: 'anything',
+      tools: { superSearch: superSearch({ apiKey: 'sr-test', fetch: f, asOf: '2026-11-02T00:00:00Z' }) },
+      stopWhen: isStepCount(3),
+    });
+
+    expect(calls).toHaveLength(1);
+    const body = JSON.parse(String(calls[0]!.init.body));
+    expect(body.as_of).toBe('2026-11-02T00:00:00Z');
+    expect(body.query).toBe('q');
+    expect(body).not.toHaveProperty('recency');
+    expect(body).not.toHaveProperty('search_queries');
+  });
+
+  // The same refusal from an API that does not serve as_of names the field,
+  // because "request body is not valid JSON" is about JSON this package
+  // wrote and reads as a bug here. The status and the code are the API's.
+  it('names asOf when an API that does not serve it refuses the whole body', async () => {
+    const refusal = { code: 'malformed_json', error: 'request body is not valid JSON for this endpoint' };
+
+    // message is a non-enumerable property of Error, so toMatchObject skips
+    // it; it has to be read off the thrown error itself.
+    const thrownBy = async (cfg: Parameters<typeof superSearch>[0]) => {
+      const t = superSearch({ apiKey: 'sr-test', fetch: fakeFetch(400, refusal).f, ...cfg });
+      try {
+        await t.execute!({ query: 'q' }, opts);
+      } catch (e) {
+        return e as JevlinError;
+      }
+      throw new Error('the refusal did not throw');
+    };
+
+    const dated = await thrownBy({ asOf: '2026-11-02T00:00:00Z' });
+    expect(dated).toBeInstanceOf(JevlinError);
+    expect(dated.status).toBe(400);
+    expect(dated.code).toBe('malformed_json');
+    expect(dated.message).toContain('request body is not valid JSON for this endpoint');
+    expect(dated.message).toContain('asOf was sent as as_of; this API may not support dated search: check baseUrl');
+
+    // The same 400 on a live search keeps the API's own words alone: asOf is
+    // then not the reason, and naming it would be a guess.
+    const live = await thrownBy({});
+    expect(live.status).toBe(400);
+    expect(live.code).toBe('malformed_json');
+    expect(live.message).toBe('Jevlin search failed (400 malformed_json): request body is not valid JSON for this endpoint');
   });
 });
