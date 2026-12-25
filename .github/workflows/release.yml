@@ -71,6 +71,9 @@ jobs:
         with:
           name: dist
           path: dist/
+      # A version cannot be published twice, so an incomplete one is refused here.
+      - name: Every file package.json names is there
+        run: ls -l dist/index.js dist/index.cjs dist/index.d.ts dist/index.d.cts
       - name: Already published?
         id: registry
         run: |
