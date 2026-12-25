@@ -4,6 +4,10 @@ import { z } from 'zod';
 /** The router's fan-out width. `fast` asks a few fast indexes, `balanced` the core set. */
 export type JevlinTier = 'fast' | 'balanced' | 'max';
 export type JevlinRecency = 'day' | 'week' | 'month' | 'year';
+/** What a dated search does with a page no engine dated: `keep` it, the default, or `drop` it. */
+export type JevlinUndated = 'keep' | 'drop';
+/** What a dated search's pages are for. */
+export type JevlinUse = 'training' | 'evaluation' | 'serving';
 
 export interface SuperSearchConfig {
   /** An `sr-` key. Defaults to the `JEVLIN_API_KEY` environment variable. */
@@ -28,6 +32,10 @@ export interface SuperSearchConfig {
    * at most 365 days back, less a minute. Sent as the API's as_of. Unset, the search is live.
    */
   asOf?: string;
+  /** With `asOf` only: `drop` leaves out the pages no engine dated. Unset, they are kept. */
+  undated?: JevlinUndated;
+  /** With `asOf` only: what the pages are for. Unset, your account's default applies. */
+  use?: JevlinUse;
 }
 
 /** How sure a dated search is that a page predates the cutoff. Present only on a dated search. */
@@ -125,6 +133,10 @@ const tierField = z
   .optional()
   .describe('fast: a few fast indexes. balanced: the core set, for when several independent sources matter.');
 
+// On a dated tool the live wording would be wrong twice: fast serves no dated
+// search, and one index's saved copies answer whichever other tier is named.
+const datedTierField = tierField.describe('balanced or max. fast cannot serve a dated search and is refused.');
+
 function readEnv(name: string): string | undefined {
   const env = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env;
   return env?.[name];
@@ -172,17 +184,23 @@ export function superSearch(config: SuperSearchConfig = {}) {
   // removes the field: a model's recency on a dated tool is stripped here,
   // before execute sees it, not forwarded and refused.
   const inputSchema = (
-    config.modelMayChooseTier ? z.object({ ...shape, tier: tierField }) : z.object(shape)
+    config.modelMayChooseTier ? z.object({ ...shape, tier: dated ? datedTierField : tierField }) : z.object(shape)
   ) as unknown as z.ZodType<SuperSearchInput>;
 
-  const description =
-    'Search the web with Jevlin SuperSearch: several search engines are asked at once and their results merged into one list. ' +
-    'Each result names the engines that found it (foundBy); a page several engines agree on is more likely the one to read. ' +
-    'Use for current information, documentation, errors, releases and anything you are not sure of.' +
-    (dated
-      ? ' Results are from the web as it was saved at or before the cutoff. Each result\'s dateEvidence says whether it is ' +
-        'published_before the cutoff\'s day, same_day, or undated (no known date).'
-      : '');
+  // A dated tool has a description of its own: one index's saved copies answer
+  // it, so there is no agreement between engines to read, and nothing after
+  // the cutoff comes back, so it is the wrong tool for current information.
+  // It names the cutoff, which is the "now" that dateEvidence is judged by.
+  const description = dated
+    ? `Search the web as it was saved at or before ${config.asOf}, with Jevlin SuperSearch. ` +
+      'Pages published after its UTC day are not returned, so do not use it for anything later. ' +
+      "Each result's dateEvidence says whether the page was published_before the cutoff's UTC day" +
+      (config.undated === 'drop'
+        ? ' or on the same_day, which may be after the cutoff time.'
+        : ', on the same_day, which may be after the cutoff time, or is undated (no known date).')
+    : 'Search the web with Jevlin SuperSearch: several search engines are asked at once and their results merged into one list. ' +
+      'Each result names the engines that found it (foundBy); a page several engines agree on is more likely the one to read. ' +
+      'Use for current information, documentation, errors, releases and anything you are not sure of.';
 
   return tool({
     description,
@@ -220,6 +238,10 @@ export function superSearch(config: SuperSearchConfig = {}) {
       // clock and its configuration, not ours — so nothing is checked here
       // and its refusal is thrown as any other is.
       if (config.asOf !== undefined) body.as_of = config.asOf;
+      // The same rule for the two options that go with it: without asOf the
+      // API refuses each by name, which says more than leaving it out would.
+      if (config.undated !== undefined) body.undated = config.undated;
+      if (config.use !== undefined) body.use = config.use;
 
       const timeout = AbortSignal.timeout(config.timeoutMs ?? 30_000);
       const signal = options?.abortSignal ? AbortSignal.any([options.abortSignal, timeout]) : timeout;
@@ -229,7 +251,7 @@ export function superSearch(config: SuperSearchConfig = {}) {
         headers: {
           authorization: `Bearer ${apiKey}`,
           'content-type': 'application/json',
-          'user-agent': 'jevlin-ai-sdk/0.1.0',
+          'user-agent': 'jevlin-ai-sdk/0.2.0',
         },
         body: JSON.stringify(body),
         signal,
@@ -246,15 +268,17 @@ export function superSearch(config: SuperSearchConfig = {}) {
         } catch {
           // a non-JSON refusal keeps the generic message
         }
-        // An API that does not know as_of answers the whole body with 400
+        // An API that does not know one of the dated fields answers the whole body with 400
         // malformed_json, "request body is not valid JSON for this endpoint".
         // This package wrote that JSON and it is valid, so those words read
         // as a bug here; the field the API does not know is the one thing
         // worth naming. The default base URL serves dated search, so this is
         // a custom baseUrl pointing at a deployment that predates it. The
         // status and the code stay exactly as the API sent them.
-        if (config.asOf !== undefined && code === 'malformed_json') {
-          message += ' (asOf was sent as as_of; this API may not support dated search: check baseUrl)';
+        // Which field it was the API does not say, so every one sent is named.
+        const sent = (['asOf', 'undated', 'use'] as const).filter(k => config[k] !== undefined);
+        if (sent.length > 0 && code === 'malformed_json') {
+          message += ` (sent with ${sent.join(', ')}; this API may not support ${sent.length > 1 ? 'all of them' : 'it'}: check baseUrl)`;
         }
         throw new JevlinError(res.status, code, message);
       }

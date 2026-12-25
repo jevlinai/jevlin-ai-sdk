@@ -1,6 +1,6 @@
 {
   "name": "@jevlinsearch/ai-sdk",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Jevlin SuperSearch as a tool for the AI SDK: one call asks several search engines at once and returns one merged list, every result naming the engines that found it.",
   "license": "Apache-2.0",
   "type": "module",

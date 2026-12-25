@@ -3,6 +3,8 @@ import type {
   JevlinDateEvidence,
   JevlinRecency,
   JevlinTier,
+  JevlinUndated,
+  JevlinUse,
   SuperSearchConfig,
   SuperSearchOutput,
   SuperSearchResult,
@@ -12,7 +14,11 @@ import type {
 // (tsconfig includes test/, so npm run typecheck reads it) rather than by
 // anyone's memory. A rename, a removal or a field made required fails here.
 
-it('the new option and the new result field have the types the API gives them', () => {
+it('the options of a dated search and its result field have the types the API gives them', () => {
+  expectTypeOf<SuperSearchConfig['undated']>().toEqualTypeOf<JevlinUndated | undefined>();
+  expectTypeOf<SuperSearchConfig['use']>().toEqualTypeOf<JevlinUse | undefined>();
+  expectTypeOf<JevlinUndated>().toEqualTypeOf<'keep' | 'drop'>();
+  expectTypeOf<JevlinUse>().toEqualTypeOf<'training' | 'evaluation' | 'serving'>();
   expectTypeOf<SuperSearchConfig['asOf']>().toEqualTypeOf<string | undefined>();
   expectTypeOf<JevlinDateEvidence>().toEqualTypeOf<'published_before' | 'same_day' | 'undated'>();
   expectTypeOf<SuperSearchResult['dateEvidence']>().toEqualTypeOf<
@@ -44,7 +50,7 @@ it('every existing option keeps its name and type', () => {
   expectTypeOf<SuperSearchConfig['timeoutMs']>().toEqualTypeOf<number | undefined>();
   expectTypeOf<SuperSearchConfig['fetch']>().toEqualTypeOf<typeof globalThis.fetch | undefined>();
   expectTypeOf<keyof SuperSearchConfig>().toEqualTypeOf<
-    'apiKey' | 'baseUrl' | 'tier' | 'maxResults' | 'pageChars' | 'modelMayChooseTier' | 'timeoutMs' | 'fetch' | 'asOf'
+    'apiKey' | 'baseUrl' | 'tier' | 'maxResults' | 'pageChars' | 'modelMayChooseTier' | 'timeoutMs' | 'fetch' | 'asOf' | 'undated' | 'use'
   >();
   // The recency type is still exported and still these four windows.
   expectTypeOf<JevlinRecency>().toEqualTypeOf<'day' | 'week' | 'month' | 'year'>();

@@ -32,6 +32,8 @@ The model sends a `query` and, when it helps, `recency` (`day`, `week`, `month`,
 
 ## What the tool returns
 
+A search on `tier: 'max'`, for example:
+
 ```ts
 {
   query: 'latest stable Kubernetes release',
@@ -48,7 +50,7 @@ The model sends a `query` and, when it helps, `recency` (`day`, `week`, `month`,
   engines: [{ name: 'exa', status: 'ok', results: 8 }, { name: 'tinyfish', status: 'timeout' }],
   requestId: '01a1…',   // the trace on platform.jevlin.ai is filed under this
   billing: 'credit',
-  costUsd: 0.015,
+  costUsd: 0.027,
 }
 ```
 
@@ -76,6 +78,8 @@ superSearch({
 superSearch({
   asOf: '2026-11-02T00:00:00Z', // the web as it was saved at or before this instant
   tier: 'balanced',             // 'fast' does not serve a dated search
+  undated: 'drop',              // leave out pages no engine dated; 'keep' is the default
+  use: 'evaluation',            // 'training' | 'evaluation' | 'serving': what the pages are for
 });
 ```
 
@@ -92,7 +96,11 @@ the cutoff used is never later than the one asked for.
 
 The cutoff is a decision of the code that builds the tool, not of the model, so it is an option
 and not a model input: a model that could choose it could widen its own cutoff. One tool has one
-cutoff; build another tool for another cutoff.
+cutoff; build another tool for another cutoff. The tool's description tells the model the cutoff.
+Left `undefined`, `asOf` means a live search, so check a cutoff you read from a variable.
+
+`undated` and `use` are for a dated search only. Without `asOf` the API refuses each, with
+`undated_requires_as_of` or `use_requires_as_of`.
 
 With `asOf` set, the model is **not** offered `recency` or `searchQueries`, because the API
 refuses either beside a cutoff (`as_of_with_recency`, `as_of_conflict`) and a model cannot fix
@@ -108,7 +116,7 @@ one:
   title: 'Releases',
   published: '2026-10-28',
   excerpt: '…',
-  foundBy: ['perplexity-search'],
+  foundBy: ['keenable'],
   votes: 1,
   dateEvidence: 'published_before', // on a dated search only; absent on a live one
 }
@@ -129,7 +137,7 @@ whether a deployment serves dated searches are the API's to judge. Its refusals 
 `JevlinError`: `as_of_invalid` (not RFC 3339 with a zone, including `''`), `as_of_out_of_range`,
 `as_of_not_enabled`, `as_of_with_recency`, `as_of_conflict`, `422 as_of_unsupported_for_selection`
 (no engine in the selected tier or preset serves a dated search; the message names the ones that
-do), `403 as_of_requires_platform_key` and `429 as_of_rate_limited` (honour its `Retry-After`).
+do), `403 as_of_requires_platform_key` and `429 as_of_rate_limited` (wait a few seconds and try again).
 
 ## Errors
 
@@ -137,7 +145,7 @@ A refusal from the router is thrown as a `JevlinError` with the HTTP `status` an
 
 ## Pricing
 
-A search from this package is billed at list price from your account's credit: see [Pricing](https://docs.jevlin.ai/use/pricing). The free allowance is for searches that carry an agent's trajectory, which the Jevlin client sends from a coding agent's hooks; this package does not send one.
+A search from this package costs the same as one sent to the API directly, paid from your account's credit: see [Pricing](https://docs.jevlin.ai/use/pricing).
 
 ## Links
 
