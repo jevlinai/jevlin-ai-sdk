@@ -8,6 +8,8 @@
 npm install @jevlinsearch/ai-sdk
 ```
 
+It works with version 5, 6 or 7 of `ai`, and version 4 of `zod`.
+
 Set `JEVLIN_API_KEY` to an `sr-` key from [platform.jevlin.ai](https://platform.jevlin.ai).
 
 ## Use
@@ -27,6 +29,8 @@ const { text } = await generateText({
 
 console.log(text);
 ```
+
+In version 5 and 6 of `ai`, `isStepCount` is called `stepCountIs`.
 
 The model sends a `query` and, when it helps, `recency` (`day`, `week`, `month`, `year`), `domains` (bare hostnames) and `searchQueries` (up to four other wordings of the same question, pooled with the first).
 

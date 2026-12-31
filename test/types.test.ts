@@ -1,3 +1,4 @@
+import ts from 'typescript';
 import { expect, expectTypeOf, it } from 'vitest';
 import type {
   JevlinDateEvidence,
@@ -65,3 +66,25 @@ it('the output shape is untouched', () => {
 it('the runtime exports are exactly the two they were', async () => {
   expect(Object.keys(await import('../src/index')).sort()).toEqual(['JevlinError', 'superSearch']);
 });
+
+// Emits the declaration file as the build does. An inferred return type is
+// written out there as one AI SDK major's tool, with imports from its internal
+// packages, and an app on another major then fails to compile.
+it("the published types name the AI SDK's Tool and copy nothing out of it", () => {
+  let dts = '';
+  const program = ts.createProgram(['src/index.ts'], {
+    target: ts.ScriptTarget.ES2022,
+    module: ts.ModuleKind.ESNext,
+    moduleResolution: ts.ModuleResolutionKind.Bundler,
+    strict: true,
+    skipLibCheck: true,
+    declaration: true,
+    emitDeclarationOnly: true,
+  });
+  program.emit(undefined, (_file, text) => {
+    dts += text;
+  });
+  expect(dts).toContain('export declare function superSearch(config?: SuperSearchConfig): SuperSearchTool;');
+  expect(dts).toContain('type SuperSearchTool = Tool<SuperSearchInput, SuperSearchOutput>');
+  expect(dts).not.toContain('@ai-sdk/');
+}, 30_000);

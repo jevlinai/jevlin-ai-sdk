@@ -1,4 +1,4 @@
-import { tool } from 'ai';
+import { tool, type Tool } from 'ai';
 import { z } from 'zod';
 
 /** The router's fan-out width. `fast` asks a few fast indexes, `balanced` the core set. */
@@ -166,11 +166,19 @@ type RouterResponse = {
   usage?: { billing?: string; cost_micros?: number };
 };
 
+// Written out, not inferred: an inferred type is copied into the published
+// index.d.ts as the shape a tool has in the AI SDK this package was built
+// with, and that shape does not compile against another major. Naming Tool
+// leaves it to the AI SDK the app has installed. execute is always there.
+type SuperSearchTool = Tool<SuperSearchInput, SuperSearchOutput> & {
+  execute: NonNullable<Tool<SuperSearchInput, SuperSearchOutput>['execute']>;
+};
+
 /**
  * Jevlin SuperSearch as an AI SDK tool. One call asks several search engines at once and
  * returns one merged, de-duplicated list in which every result names the engines that found it.
  */
-export function superSearch(config: SuperSearchConfig = {}) {
+export function superSearch(config: SuperSearchConfig = {}): SuperSearchTool {
   const dated = config.asOf !== undefined;
   // The two inputs the API refuses beside as_of: a snapshot takes no date
   // filter (as_of_with_recency) and a dated search runs the query alone
